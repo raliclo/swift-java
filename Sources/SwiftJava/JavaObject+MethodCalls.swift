@@ -181,6 +181,54 @@ extension AnyJavaObject {
     )
   }
 
+  /// Look up a Java instance method on this object's class through
+  /// `_JNIMemberCache`.
+  ///
+  /// A cached ID is reused when this object is an instance of the class the ID
+  /// was resolved on (`IsInstanceOf`); calls through it dispatch virtually, so
+  /// an override in this object's class is still the one that runs. Otherwise
+  /// the method is resolved on this object's runtime class, as before the
+  /// cache, and that class is added.
+  ///
+  /// 經由 `_JNIMemberCache` 在此物件的類別上查找 Java 實例方法。此物件是解析該 ID 所用類別的實例時
+  /// (`IsInstanceOf`)沿用快取的 ID;經由它的呼叫是虛擬分派，所以此物件類別中的覆寫仍會被執行。否則就像
+  /// 快取之前一樣在此物件的執行期類別上解析，並加入該類別。
+  func cachedJavaMethodLookup<each Param: JavaValue>(
+    methodName: String,
+    parameterTypes: repeat (each Param).Type,
+    resultKey: Any.Type,
+    resultType: JavaType,
+    in environment: JNIEnvironment
+  ) throws -> jmethodID {
+    let this = javaThis
+    let key = _JNIMemberKey(
+      kind: .instanceMethod,
+      name: methodName,
+      types: _jniMethodTypeKey(repeat (each Param).self, result: resultKey)
+    )
+    if let methodID = _JNIMemberCache.shared.methodID(
+      for: key,
+      where: { environment.interface.IsInstanceOf(environment, this, $0) == JNI_TRUE }
+    ) {
+      return methodID
+    }
+
+    let thisClass = try environment.translatingJNIExceptions {
+      environment.interface.GetObjectClass(environment, this)
+    }!
+    defer { environment.interface.DeleteLocalRef(environment, thisClass) }
+
+    let methodID = try Self.javaMethodLookup(
+      thisClass: thisClass,
+      methodName: methodName,
+      parameterTypes: repeat (each Param).self,
+      resultType: resultType,
+      in: environment
+    )
+    _JNIMemberCache.shared.storeMethodID(methodID, for: key, resolvedOn: thisClass, in: environment)
+    return methodID
+  }
+
   /// Call a Java method with the given name and arguments, which must be of the correct
   /// type, that produces the given result type.
   public func dynamicJavaMethodCall<each Param: JavaValue, Result: JavaValue>(
@@ -188,12 +236,17 @@ extension AnyJavaObject {
     arguments: repeat each Param,
     resultType: Result.Type
   ) throws -> Result {
-    let methodID = try javaMethodLookup(
+    let environment = try JavaVirtualMachine.shared().environment()
+    let methodID = try cachedJavaMethodLookup(
       methodName: methodName,
       parameterTypes: repeat (each Param).self,
-      resultType: Result.self
+      resultKey: Result.self,
+      resultType: Result.javaType,
+      in: environment
     )
-    return try javaMethodCall(
+    return try Self.javaMethodCall(
+      in: environment,
+      this: javaThis,
       method: methodID,
       args: repeat each arguments
     )
@@ -205,8 +258,17 @@ extension AnyJavaObject {
     methodName: String,
     arguments: repeat each Param
   ) throws {
-    let methodID = try javaMethodLookup(methodName: methodName, parameterTypes: repeat (each Param).self)
-    return try javaMethodCall(
+    let environment = try JavaVirtualMachine.shared().environment()
+    let methodID = try cachedJavaMethodLookup(
+      methodName: methodName,
+      parameterTypes: repeat (each Param).self,
+      resultKey: Void.self,
+      resultType: .void,
+      in: environment
+    )
+    return try Self.javaMethodCall(
+      in: environment,
+      this: javaThis,
       method: methodID,
       args: repeat each arguments
     )
@@ -264,15 +326,32 @@ extension AnyJavaObject {
     arguments: repeat each Param
   ) throws -> jobject {
     try Self.withJNIClass(in: environment) { thisClass in
-      // Compute the method signature so we can find the right method, then look up the
-      // method within the class.
-      let methodID = try Self.javaMethodLookup(
-        thisClass: thisClass,
-        methodName: javaConstructorName,
-        parameterTypes: repeat (each Param).self,
-        resultType: .void,
-        in: environment
+      // Look the constructor up through the cache, keyed by the parameter types
+      // and matched to this exact class (`IsSameObject`); on a miss, compute the
+      // method signature and look it up within the class.
+      // 經由快取查找建構子：以參數型別為鍵，並比對到這個確切的類別(`IsSameObject`);未命中時才算出簽章，
+      // 在類別內查找。
+      let key = _JNIMemberKey(
+        kind: .constructor,
+        name: javaConstructorName,
+        types: _jniMethodTypeKey(repeat (each Param).self, result: Void.self)
       )
+      let methodID: jmethodID
+      if let cached = _JNIMemberCache.shared.methodID(
+        for: key,
+        where: { environment.interface.IsSameObject(environment, thisClass, $0) == JNI_TRUE }
+      ) {
+        methodID = cached
+      } else {
+        methodID = try Self.javaMethodLookup(
+          thisClass: thisClass,
+          methodName: javaConstructorName,
+          parameterTypes: repeat (each Param).self,
+          resultType: .void,
+          in: environment
+        )
+        _JNIMemberCache.shared.storeMethodID(methodID, for: key, resolvedOn: thisClass, in: environment)
+      }
 
       // Wrap arg creation and the constructor call in a local frame, promoting
       // the new object's local ref to the outer frame so the caller can wrap
@@ -288,17 +367,33 @@ extension AnyJavaObject {
     }
   }
 
-  /// Retrieve the JNI field ID for a field with the given name and type.
+  /// Retrieve the JNI field ID for a field with the given name and type,
+  /// through `_JNIMemberCache` (reused when this object is an instance of the
+  /// class the ID was resolved on, as for methods).
+  /// 經由 `_JNIMemberCache` 取得欄位的 JNI field ID(與方法相同，此物件是解析該 ID 所用類別的實例時沿用)。
   private func getJNIFieldID<FieldType: JavaValue>(_ fieldName: String, fieldType: FieldType.Type) -> jfieldID?
   where FieldType: ~Copyable {
     let this = javaThis
     let environment = try! JavaVirtualMachine.shared().environment()
 
+    let mangling = FieldType.jniMangling
+    let key = _JNIMemberKey(kind: .instanceField, name: fieldName, signature: mangling)
+    if let fieldID = _JNIMemberCache.shared.fieldID(
+      for: key,
+      where: { environment.interface.IsInstanceOf(environment, this, $0) == JNI_TRUE }
+    ) {
+      return fieldID
+    }
+
     // Retrieve the Java class instance from the object.
     let thisClass = environment.interface.GetObjectClass(environment, this)!
     defer { environment.interface.DeleteLocalRef(environment, thisClass) }
 
-    return environment.interface.GetFieldID(environment, thisClass, fieldName, FieldType.jniMangling)
+    guard let fieldID = environment.interface.GetFieldID(environment, thisClass, fieldName, mangling) else {
+      return nil
+    }
+    _JNIMemberCache.shared.storeFieldID(fieldID, for: key, resolvedOn: thisClass, in: environment)
+    return fieldID
   }
 
   public subscript<FieldType: JavaValue>(
@@ -326,6 +421,49 @@ extension AnyJavaObject {
 }
 
 extension JavaClass {
+  /// Look up a static method of this class through `_JNIMemberCache`, matched
+  /// to this exact class (`IsSameObject`); on a miss, compute the method
+  /// signature and look the method up within the class.
+  /// 經由 `_JNIMemberCache` 查找此類別的 static 方法，比對到這個確切的類別(`IsSameObject`);未命中時才算出
+  /// 簽章，在類別內查找。
+  func cachedStaticMethodLookup<each Param: JavaValue>(
+    methodName: String,
+    parameterTypes: repeat (each Param).Type,
+    resultKey: Any.Type,
+    resultType: JavaType,
+    in environment: JNIEnvironment
+  ) throws -> jmethodID {
+    let thisClass = javaThis
+    let key = _JNIMemberKey(
+      kind: .staticMethod,
+      name: methodName,
+      types: _jniMethodTypeKey(repeat (each Param).self, result: resultKey)
+    )
+    if let methodID = _JNIMemberCache.shared.methodID(
+      for: key,
+      where: { environment.interface.IsSameObject(environment, thisClass, $0) == JNI_TRUE }
+    ) {
+      return methodID
+    }
+
+    // Compute the method signature so we can find the right method, then look up the
+    // method within the class.
+    let methodSignature = methodMangling(
+      parameterTypes: repeat (each Param).self,
+      resultType: resultType
+    )
+    let methodID = try environment.translatingJNIExceptions {
+      environment.interface.GetStaticMethodID(
+        environment,
+        thisClass,
+        methodName,
+        methodSignature
+      )
+    }!
+    _JNIMemberCache.shared.storeMethodID(methodID, for: key, resolvedOn: thisClass, in: environment)
+    return methodID
+  }
+
   /// Call a Java static method with the given name and arguments, which must be
   /// of the correct type, that produces the given result type.
   public func dynamicJavaStaticMethodCall<each Param: JavaValue, Result: JavaValue>(
@@ -336,20 +474,13 @@ extension JavaClass {
     let thisClass = javaThis
     let environment = try! JavaVirtualMachine.shared().environment()
 
-    // Compute the method signature so we can find the right method, then look up the
-    // method within the class.
-    let methodSignature = methodMangling(
+    let methodID = try cachedStaticMethodLookup(
+      methodName: methodName,
       parameterTypes: repeat (each Param).self,
-      resultType: Result.javaType
+      resultKey: Result.self,
+      resultType: Result.javaType,
+      in: environment
     )
-    let methodID = try environment.translatingJNIExceptions {
-      environment.interface.GetStaticMethodID(
-        environment,
-        thisClass,
-        methodName,
-        methodSignature
-      )
-    }!
 
     let jniMethod = Result.jniStaticMethodCall(in: environment)
     return try environment.withLocalFrame(capacity: countArgs(repeat each arguments) + 1) {
@@ -370,20 +501,13 @@ extension JavaClass {
     let thisClass = javaThis
     let environment = try JavaVirtualMachine.shared().environment()
 
-    // Compute the method signature so we can find the right method, then look up the
-    // method within the class.
-    let methodSignature = methodMangling(
+    let methodID = try cachedStaticMethodLookup(
+      methodName: methodName,
       parameterTypes: repeat (each Param).self,
-      resultType: .void
+      resultKey: Void.self,
+      resultType: .void,
+      in: environment
     )
-    let methodID = try environment.translatingJNIExceptions {
-      environment.interface.GetStaticMethodID(
-        environment,
-        thisClass,
-        methodName,
-        methodSignature
-      )
-    }!
 
     let jniMethod = environment.interface.CallStaticVoidMethodA
     try environment.withLocalFrame(capacity: countArgs(repeat each arguments) + 1) {
@@ -395,10 +519,26 @@ extension JavaClass {
   }
 
   /// Retrieve the JNI field ID for a field with the given name and type.
+  /// Cached through `_JNIMemberCache`, matched to this exact class (`IsSameObject`).
+  /// 經由 `_JNIMemberCache` 快取，比對到這個確切的類別(`IsSameObject`)。
   private func getJNIStaticFieldID<FieldType: JavaValue>(_ fieldName: String, fieldType: FieldType.Type) -> jfieldID? {
     let environment = try! JavaVirtualMachine.shared().environment()
+    let thisClass = javaThis
 
-    return environment.interface.GetStaticFieldID(environment, javaThis, fieldName, FieldType.jniMangling)
+    let mangling = FieldType.jniMangling
+    let key = _JNIMemberKey(kind: .staticField, name: fieldName, signature: mangling)
+    if let fieldID = _JNIMemberCache.shared.fieldID(
+      for: key,
+      where: { environment.interface.IsSameObject(environment, thisClass, $0) == JNI_TRUE }
+    ) {
+      return fieldID
+    }
+
+    guard let fieldID = environment.interface.GetStaticFieldID(environment, thisClass, fieldName, mangling) else {
+      return nil
+    }
+    _JNIMemberCache.shared.storeFieldID(fieldID, for: key, resolvedOn: thisClass, in: environment)
+    return fieldID
   }
 
   public subscript<FieldType: JavaValue>(

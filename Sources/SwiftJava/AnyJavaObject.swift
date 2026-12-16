@@ -156,7 +156,46 @@ extension AnyJavaObject {
         return try _withJNIClassFromDefaultClassLoader(in: environment, body)
       }
     } else {
-      return try _withJNIClassFromDefaultClassLoader(in: environment, body)
+      // Resolved once per Swift type and kept as a global reference in
+      // `_JNIMemberCache`. Types with a custom class loader above are not
+      // cached, because their loader is asked again on every call.
+      // 每個 Swift 型別只解析一次，以全域參照保存在 `_JNIMemberCache`。上面使用自訂 class loader 的型別
+      // 不快取，因為每次呼叫都會重新詢問它們的 loader。
+      let swiftType = ObjectIdentifier(Self.self)
+      if let cached = _JNIMemberCache.shared.javaClass(for: swiftType) {
+        return try body(cached)
+      }
+      let resolved = try _resolveGlobalJNIClassFromDefaultClassLoader(in: environment)
+      return try body(_JNIMemberCache.shared.storeJavaClass(resolved, for: swiftType, in: environment))
+    }
+  }
+
+  /// Resolve the Java class for this type as `_withJNIClassFromDefaultClassLoader`
+  /// does (`FindClass`, then the application class loader), and return a new
+  /// global reference to it. The `FindClass` local reference is deleted.
+  /// 與 `_withJNIClassFromDefaultClassLoader` 相同的方式解析此型別的 Java 類別(`FindClass`,再來是
+  /// application class loader),回傳一個新的全域參照,`FindClass` 的區域參照會被刪除。
+  private static func _resolveGlobalJNIClassFromDefaultClassLoader(
+    in environment: JNIEnvironment
+  ) throws -> jclass {
+    do {
+      let localClass = try environment.translatingJNIExceptions {
+        environment.interface.FindClass(
+          environment,
+          fullJavaClassNameWithSlashes
+        )
+      }!
+      defer { environment.interface.DeleteLocalRef(environment, localClass) }
+      return environment.interface.NewGlobalRef(environment, localClass)!
+    } catch {
+      if let applicationClassLoader = JNI.shared?.applicationClassLoader {
+        // OK to force unwrap, as classLoader will throw ClassNotFoundException
+        // if the class cannot be found.
+        let resolvedClass = try applicationClassLoader.findClass(fullJavaClassName)!
+        return environment.interface.NewGlobalRef(environment, resolvedClass.javaThis)!
+      } else {
+        throw error
+      }
     }
   }
 }

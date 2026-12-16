@@ -121,6 +121,68 @@ class BasicRuntimeTests: XCTestCase {
       XCTFail("javaOptional is empty")
     }
   }
+
+  /// The method-ID cache must not hand one class's ID to an unrelated class
+  /// with a method of the same name and signature: `size()I` here, declared
+  /// separately by ArrayList, HashMap and BitSet. Alternating calls through the
+  /// same static wrapper type exercise the miss, the hit, and further entries.
+  /// HashMap alone does not catch a wrong reuse on HotSpot (measured
+  /// 2026-12-17, JDK 21: with the class check removed it still returned 2,
+  /// as `size` sits in the same vtable slot); BitSet, which extends Object
+  /// directly, does.
+  func testMethodIDCacheUnrelatedClassesSameSignature() throws {
+    let environment = try jvm.environment()
+    let integerClass = try JavaClass<JavaInteger>(environment: environment)
+
+    let list = ArrayList<JavaInteger>(environment: environment)
+    _ = list.add(integerClass.valueOf(7))
+    let map = HashMap<JavaInteger, JavaInteger>(environment: environment)
+    _ = map.put(integerClass.valueOf(1), integerClass.valueOf(2))
+    _ = map.put(integerClass.valueOf(3), integerClass.valueOf(4))
+
+    let listObject: JavaObject = list
+    let mapObject: JavaObject = map
+    let bitSetObject: JavaObject = BitSet(128, environment: environment)
+    for _ in 0..<3 {
+      XCTAssertEqual(try listObject.dynamicJavaMethodCall(methodName: "size", resultType: Int32.self), 1)
+      XCTAssertEqual(try mapObject.dynamicJavaMethodCall(methodName: "size", resultType: Int32.self), 2)
+      XCTAssertEqual(try bitSetObject.dynamicJavaMethodCall(methodName: "size", resultType: Int32.self), 128)
+    }
+  }
+
+  /// Cached static field and static method IDs are matched to their class.
+  func testStaticMemberCache() throws {
+    let environment = try jvm.environment()
+    let integerClass = try JavaClass<JavaInteger>(environment: environment)
+    for _ in 0..<3 {
+      XCTAssertEqual(integerClass.MAX_VALUE, Int32.max)
+      XCTAssertEqual(integerClass.valueOf(5).intValue(), 5)
+    }
+  }
+
+  /// Many threads miss and fill the cache at once; IDs and class references
+  /// are shared, each thread uses its own JNIEnv.
+  func testMethodIDCacheConcurrentThreads() throws {
+    let environment = try jvm.environment()
+    let list = ArrayList<JavaInteger>(environment: environment)
+    let integerClass = try JavaClass<JavaInteger>(environment: environment)
+    _ = list.add(integerClass.valueOf(1))
+    _ = list.add(integerClass.valueOf(2))
+
+    let iterations = 16
+    let results = UnsafeMutableBufferPointer<Int32>.allocate(capacity: iterations)
+    defer { results.deallocate() }
+    nonisolated(unsafe) let unsafeResults = results
+    nonisolated(unsafe) let sharedList = list
+    DispatchQueue.concurrentPerform(iterations: iterations) { index in
+      let threadEnvironment = try! JavaVirtualMachine.shared().environment()
+      // Constructor and class cache, from each thread.
+      let local = ArrayList<JavaInteger>(environment: threadEnvironment)
+      _ = local.add(try! JavaClass<JavaInteger>(environment: threadEnvironment).valueOf(Int32(index)))
+      unsafeResults[index] = sharedList.size() + local.size()
+    }
+    XCTAssertEqual(Array(results), Array(repeating: 3, count: iterations))
+  }
 }
 
 @JavaClass("org.swift.javakit.Nonexistent")
